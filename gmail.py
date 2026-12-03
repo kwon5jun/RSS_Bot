@@ -50,6 +50,10 @@ def build_body(summary: dict) -> tuple:
 
     text_lines = [head, ""]
     html_lines = [f"<h2>{escape(head)}</h2>"]
+    note = summary.get("note")
+    if note:  # 선별 단계 실패 등 안내 문구
+        text_lines += [f"※ {note}", ""]
+        html_lines.append(f'<p style="color:#b45309">※ {escape(note)}</p>')
     if not topics:
         text_lines.append("선별된 기사가 없습니다.")
         html_lines.append("<p>선별된 기사가 없습니다.</p>")

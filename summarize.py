@@ -198,10 +198,17 @@ def extract_events(client: anthropic.Anthropic, items: list) -> dict:
     for b in range(batches):
         start = b * EXTRACT_BATCH + 1
         chunk = items[start - 1:start - 1 + EXTRACT_BATCH]
-        result = call_claude(
-            client, EXTRACT_PROMPT, build_extract_prompt(chunk, start),
-            EXTRACT_SCHEMA, Extraction, f"1단계 요약 {b + 1}/{batches}",
-        )
+        label = f"1단계 요약 {b + 1}/{batches}"
+        try:
+            result = call_claude(
+                client, EXTRACT_PROMPT, build_extract_prompt(chunk, start),
+                EXTRACT_SCHEMA, Extraction, label,
+            )
+        except (anthropic.APIError, RuntimeError) as e:
+            # 이 묶음은 건너뛰고 계속 진행 (해당 기사들은 아래에서 제목으로 대신함)
+            log.error(f"[{label}] 실패, 기사 {start}~{start + len(chunk) - 1}번은 제목으로 대신하고 계속 진행: "
+                      f"{type(e).__name__}: {e}")
+            continue
         for ev in result.events:
             if start <= ev.no < start + len(chunk):
                 events.setdefault(ev.no, ev)
@@ -252,21 +259,49 @@ def parse_lines(lines: List[str], total: int) -> List[dict]:
     return [g for g in groups if g["numbers"]]
 
 
-def select_articles(client: anthropic.Anthropic, items: list) -> List[dict]:
-    """1단계 요약 후 2단계 선별을 거쳐 주제별로 분류된 기사 번호 [{topic, numbers}]를 반환한다."""
+# 2단계 실패 시 1단계 유형으로 대신 분류할 때 제외할 유형과 주제 이름
+FALLBACK_EXCLUDE = {"제품홍보", "행사·협약·수상", "인사·부고"}
+FALLBACK_TOPICS = {
+    "보안사고": "보안 사고·침해", "취약점": "취약점", "위협동향": "위협·공격 동향",
+    "정책규제": "정책·규제", "업계동향": "업계 동향", "기타": "기타",
+}
+
+
+def fallback_groups(events: dict) -> List[dict]:
+    """2단계가 실패했을 때 1단계 유형으로 분류한다. (홍보·행사·인사 유형 제외, 중복 확인 없음)"""
+    groups = []
+    for kind, topic in FALLBACK_TOPICS.items():
+        numbers = sorted(n for n, ev in events.items() if ev.kind == kind)
+        if numbers:
+            groups.append({"topic": topic, "numbers": numbers})
+    return groups
+
+
+def select_articles(client: anthropic.Anthropic, items: list) -> tuple:
+    """1단계 요약 후 2단계 선별을 거쳐 ([{topic, numbers}], 안내 문구)를 반환한다.
+
+    2단계가 실패하면 중단하지 않고 1단계 유형으로 대신 분류하며, 안내 문구에 그 사실을 담는다.
+    """
     _token_total.update(input=0, output=0, calls=0)
 
     events = extract_events(client, items)
-    result = call_claude(
-        client, SELECT_PROMPT, build_select_prompt(items, events),
-        SELECT_SCHEMA, Selection, "2단계 선별",
-    )
+    note = ""
+    try:
+        result = call_claude(
+            client, SELECT_PROMPT, build_select_prompt(items, events),
+            SELECT_SCHEMA, Selection, "2단계 선별",
+        )
+        groups = parse_lines(result.lines, len(items))
+    except (anthropic.APIError, RuntimeError) as e:
+        log.error(f"[2단계 선별] 실패, 1단계 유형으로 대신 분류하고 계속 진행: {type(e).__name__}: {e}")
+        groups = fallback_groups(events)
+        note = "AI 선별 단계에 실패해 기사 유형별로 자동 분류했습니다. 중복 기사가 포함될 수 있습니다."
 
     log.info(
         f"토큰 사용량 합계: 호출 {_token_total['calls']}회, 입력 {_token_total['input']:,} / "
         f"출력 {_token_total['output']:,} / 합계 {_token_total['input'] + _token_total['output']:,}"
     )
-    return parse_lines(result.lines, len(items))
+    return groups, note
 
 
 def main():
@@ -284,15 +319,10 @@ def main():
 
     client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 환경변수 사용
     try:
-        groups = select_articles(client, items)
-    except anthropic.APIConnectionError as e:
-        log.error(f"Claude API 네트워크 오류: {e}")
-        return
-    except anthropic.APIStatusError as e:
-        log.error(f"Claude API 오류 {e.status_code}: {e.message}")
-        return
-    except RuntimeError as e:
-        log.error(f"선별 실패: {e}")
+        groups, note = select_articles(client, items)
+    except Exception as e:
+        # 단계별 실패는 select_articles 안에서 처리하므로, 여기는 예상하지 못한 오류만 해당
+        log.exception(f"선별 중 예상하지 못한 오류: {type(e).__name__}: {e}")
         return
 
     # 반환받은 번호 -> 제목, description, 링크 (주제별)
@@ -318,6 +348,8 @@ def main():
         "count": count,
         "topics": topics,
     }
+    if note:
+        summary["note"] = note
     save_json(summary, SUMMARY_PATH)
     log.info(f"{daily.get('date')}: {len(items)}건 중 {count}건, {len(topics)}개 주제로 선별 -> {SUMMARY_PATH}")
     for t in topics:
